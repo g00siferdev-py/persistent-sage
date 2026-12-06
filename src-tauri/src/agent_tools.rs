@@ -1340,6 +1340,23 @@ pub fn strip_embedded_tool_call_markup(content: &str) -> String {
     out.trim().to_string()
 }
 
+/// Keep a reply that only mentions tool XML. Replace it only when the text is an
+/// unexecuted `<function_calls>` / `<invoke name="...">` block and nothing else.
+pub fn preserve_prose_around_tool_markup(content: &str, fallback: &str) -> String {
+    if !content_has_embedded_tool_calls(content) {
+        return content.to_string();
+    }
+    if parse_text_embedded_tool_calls(content).is_empty() {
+        return content.to_string();
+    }
+    let stripped = strip_embedded_tool_call_markup(content);
+    if stripped.is_empty() {
+        fallback.to_string()
+    } else {
+        stripped
+    }
+}
+
 /// Run one built-in tool by name; returns text for the `tool` message.
 pub async fn run_builtin_tool(
     http: &reqwest::Client,
@@ -1616,5 +1633,34 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("Example headline"), "{lines:?}");
         assert!(lines[0].contains("https://example.com/page"), "{lines:?}");
+    }
+
+    #[test]
+    fn prose_mentioning_invoke_tag_is_kept() {
+        let text = "An invoke tag looks like `<invoke>` and is not itself a tool call.";
+        let out = preserve_prose_around_tool_markup(text, "FALLBACK");
+        assert_eq!(out, text);
+        assert!(parse_text_embedded_tool_calls(text).is_empty());
+    }
+
+    #[test]
+    fn prose_mentioning_function_calls_wrapper_is_kept() {
+        let text = "Wrap tool calls in `<function_calls>` when the API has no native tools.";
+        let out = preserve_prose_around_tool_markup(text, "FALLBACK");
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn bare_tool_xml_without_prose_uses_fallback() {
+        let text = "<function_calls>\n<invoke name=\"web_search\">\n<parameter name=\"query\">news</parameter>\n</invoke>\n</function_calls>";
+        let out = preserve_prose_around_tool_markup(text, "FALLBACK");
+        assert_eq!(out, "FALLBACK");
+    }
+
+    #[test]
+    fn prose_around_a_tool_block_is_kept() {
+        let text = "I looked that up.\n<function_calls>\n<invoke name=\"web_search\">\n<parameter name=\"query\">news</parameter>\n</invoke>\n</function_calls>";
+        let out = preserve_prose_around_tool_markup(text, "FALLBACK");
+        assert_eq!(out, "I looked that up.");
     }
 }
