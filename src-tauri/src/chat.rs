@@ -644,13 +644,9 @@ pub(crate) async fn agent_complete_with_tools(
         let resp = engine.complete(&req).await?;
         let tool_calls = resolve_tool_calls(&resp);
         if tool_calls.is_empty() {
-            if crate::agent_tools::content_has_embedded_tool_calls(&resp.content) {
-                return Err(ProviderError::Api(
-                    "The model returned tool-call XML in plain text, but Persistent Sage could not parse or run it. \
-                     Try again, or use a model with native tool support (e.g. gpt-4o, Claude 3+, Llama 3.1+ tools)."
-                        .into(),
-                ));
-            }
+            // `resolve_tool_calls` already parsed embedded XML. A leftover `<invoke`
+            // or `<function_calls` mention is prose (an explanation or a code sample),
+            // not a failed call — failing the turn here drops the answer.
             return Ok(resp.content);
         }
         if resp.tool_calls.is_empty() {
@@ -697,103 +693,6 @@ pub(crate) async fn agent_complete_with_tools(
     Err(ProviderError::Api(
         format!("Agent stopped after maximum tool rounds ({max_tool_rounds}) — try a narrower question."),
     ))
-}
-
-/// If the model printed tool XML on a non-tool code path, run tools and ask the model again.
-async fn try_complete_after_embedded_tool_xml(
-    engine: &(dyn LLMProviderEngine + Send + Sync),
-    http: &reqwest::Client,
-    workspace_root: Option<&Path>,
-    data_directory: &Path,
-    database_app_data_enabled: bool,
-    database_allow_write: bool,
-    browser_ignore_robots: bool,
-    personality: Option<&crate::personality::PersonalityManager>,
-    memory_tools: Option<(&crate::settings::SettingsManager, &dyn ConversationMemory)>,
-    coding_ctx: Option<&crate::coding::CodingTurnContext>,
-    tool_stream: Option<&crate::tool_stream::ToolStreamEmitter>,
-    settings: Option<&crate::settings::SettingsManager>,
-    conversation_id: &str,
-    mut messages: Vec<ChatTurn>,
-    assistant_xml: &str,
-    max_tokens: Option<u32>,
-    temperature: f32,
-    thinking_effort: Option<String>,
-    backend: AgentWebToolBackend,
-    tools: Vec<ToolDefinition>,
-    max_tool_rounds: usize,
-) -> Result<Option<String>, ProviderError> {
-    let calls = crate::agent_tools::parse_text_embedded_tool_calls(assistant_xml);
-    if calls.is_empty() {
-        return Ok(None);
-    }
-    eprintln!(
-        "persistent-sage: running {} embedded tool call(s) from model text (not native API)",
-        calls.len()
-    );
-    let resp = CompletionResponse {
-        content: assistant_xml.to_string(),
-        tool_calls: calls.clone(),
-        finish_reason: None,
-        usage: None,
-    };
-    let round = completion_for_tool_round(&resp, &calls);
-    let vision_followup = apply_tool_round_messages(
-        http,
-        workspace_root,
-        data_directory,
-        database_app_data_enabled,
-        database_allow_write,
-        browser_ignore_robots,
-        personality,
-        memory_tools,
-        coding_ctx,
-        tool_stream,
-        settings,
-        conversation_id,
-        &mut messages,
-        &round,
-        backend,
-    )
-    .await?;
-    if vision_followup {
-        if let Some(ts) = tool_stream {
-            ts.turn_status("Reviewing workspace image…");
-        }
-        let req = CompletionRequest {
-            messages: messages.clone(),
-            tools: None,
-            max_tokens,
-            temperature: Some(temperature),
-            thinking_effort: thinking_effort.clone(),
-        };
-        let resp = engine.complete(&req).await?;
-        return Ok(Some(resp.content));
-    }
-    let text = agent_complete_with_tools(
-        engine,
-        http,
-        workspace_root,
-        data_directory,
-        database_app_data_enabled,
-        database_allow_write,
-        browser_ignore_robots,
-        personality,
-        memory_tools,
-        coding_ctx,
-        tool_stream,
-        settings,
-        conversation_id,
-        messages,
-        max_tokens,
-        temperature,
-        thinking_effort,
-        backend,
-        tools,
-        max_tool_rounds,
-    )
-    .await?;
-    Ok(Some(text))
 }
 
 fn user_facing_tool_markup_message(provider_id: &str, current_turn_has_image: bool) -> String {
@@ -1131,8 +1030,6 @@ async fn run_chat_completion(
         );
     }
 
-    let messages_for_tool_recovery = messages.clone();
-
     if has_images {
         eprintln!(
             "persistent-sage: chat completion includes image(s) for provider={provider_id} tools={}",
@@ -1266,56 +1163,18 @@ async fn run_chat_completion(
             );
         }
 
-        if crate::agent_tools::content_has_embedded_tool_calls(&full) {
-            if let Some(backend) = agent_tool_backend {
-                match try_complete_after_embedded_tool_xml(
-                    engine.as_ref(),
-                    &state.http,
-                    workspace_root_for_tools,
-                    state.data_directory.as_path(),
-                    database_app_data_enabled,
-                    database_allow_write,
-                    browser_ignore_robots,
-                    personality_for_tools,
-                    memory_tools_ctx,
-                    coding_ctx_ref,
-                    tool_stream,
-                    settings_for_tools,
-                    conversation_id,
-                    messages_for_tool_recovery,
-                    &full,
-                    max_tokens,
-                    temperature,
-                    thinking_effort.clone(),
-                    backend,
-                    tool_definitions.clone(),
-                    max_tool_rounds,
-                )
-                .await
-                {
-                    Ok(Some(text)) => {
-                        full = text;
-                        if options.emit_stream {
-                            emit_synthetic_stream_deltas(app, conversation_id, &full);
-                        }
-                    }
-                    Ok(None) | Err(_) => {
-                        full = user_facing_tool_markup_message(provider_id, current_turn_has_image);
-                    }
-                }
-            } else {
-                full = user_facing_tool_markup_message(provider_id, current_turn_has_image);
-            }
-        }
+        // This arm has no tool backend. Hide a raw tool-call dump, but keep an
+        // explanation that only mentions `<invoke>` or `<function_calls>`.
+        let fallback = user_facing_tool_markup_message(provider_id, current_turn_has_image);
+        full = crate::agent_tools::preserve_prose_around_tool_markup(&full, &fallback);
     }
 
     let mut reply = full;
     if reply.trim().is_empty() {
         reply = "(no text in model response)".into();
     }
-    if crate::agent_tools::content_has_embedded_tool_calls(&reply) {
-        reply = user_facing_tool_markup_message(provider_id, current_turn_has_image);
-    }
+    let fallback = user_facing_tool_markup_message(provider_id, current_turn_has_image);
+    reply = crate::agent_tools::preserve_prose_around_tool_markup(&reply, &fallback);
 
     if options.persist_assistant_message {
         let (mut body, artifact_json) = if state.settings.artifacts_enabled() {
