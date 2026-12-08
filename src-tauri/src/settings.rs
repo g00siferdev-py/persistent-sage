@@ -779,22 +779,49 @@ fn stretch_ikm_to_aes_key(ikm: &[u8; 32], salt: &[u8; 16]) -> Result<[u8; 32], S
     Ok(out)
 }
 
-#[cfg(unix)]
-fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(data)?;
-    Ok(())
-}
+/// Replace `path` with `data`, leaving the previous file intact if the write fails.
+///
+/// Opening the destination with truncate destroys API keys (and crashes the next
+/// launch) when `write_all` hits a full disk or the process dies mid-write.
+/// Pulse, email-seen, and settings saves all rewrite `settings.json` this way.
+pub(crate) fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("secret");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{nanos}.tmp",
+        std::process::id()
+    ));
 
-#[cfg(not(unix))]
-fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, data)
+    let result = (|| -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 fn read_exact(path: &Path, n: usize) -> Result<Vec<u8>, SettingsError> {
@@ -2249,7 +2276,82 @@ fn normalize_key_slot(provider: &str) -> Result<String, SettingsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_ollama_cloud_model, normalize_key_slot};
+    use super::{default_ollama_cloud_model, normalize_key_slot, write_secret_file};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch_dir() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "persistent-sage-secret-write-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn secret_write_replaces_existing_bytes() {
+        let dir = scratch_dir();
+        let path = dir.join("settings.json");
+        write_secret_file(&path, b"{\"version\":1}").unwrap();
+        write_secret_file(&path, b"{\"version\":1,\"openai_model\":\"gpt-4o\"}").unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"{\"version\":1,\"openai_model\":\"gpt-4o\"}"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Directory is not writable, but the existing file is. Truncate-in-place would
+    /// still destroy it; the temp-file replace must fail and keep the old bytes.
+    #[cfg(unix)]
+    #[test]
+    fn secret_write_keeps_previous_file_when_replace_cannot_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode {
+            dir: PathBuf,
+        }
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let mut restore = fs::metadata(&self.dir).unwrap().permissions();
+                restore.set_mode(0o755);
+                let _ = fs::set_permissions(&self.dir, restore);
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = scratch_dir();
+        let _restore = RestoreMode { dir: dir.clone() };
+        let path = dir.join("settings.json");
+        write_secret_file(&path, b"ORIGINAL_API_KEYS").unwrap();
+        let mut file_perms = fs::metadata(&path).unwrap().permissions();
+        file_perms.set_mode(0o644);
+        fs::set_permissions(&path, file_perms).unwrap();
+        let mut dir_perms = fs::metadata(&dir).unwrap().permissions();
+        dir_perms.set_mode(0o555);
+        fs::set_permissions(&dir, dir_perms).unwrap();
+
+        let err = write_secret_file(&path, b"NEW").unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"ORIGINAL_API_KEYS", "{err}");
+    }
 
     #[test]
     fn ollama_cloud_defaults_to_a_supported_cloud_model() {

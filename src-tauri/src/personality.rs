@@ -213,7 +213,9 @@ impl PersonalityManager {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.path, json)?;
+        // Same replace-via-temp as settings.json: a failed save must not truncate
+        // personality.json, or the next launch panics in PersonalityManager::load.
+        crate::settings::write_secret_file(&self.path, json.as_bytes())?;
         Ok(())
     }
 
