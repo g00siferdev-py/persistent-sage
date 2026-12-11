@@ -620,6 +620,32 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+/// A single Google API path segment.
+///
+/// Calendar, Tasks, Gmail, and Drive ids are interpolated into request URLs.
+/// The URL parser resolves `..`, decodes `%2e%2e`, and turns `\` into `/`, so an
+/// id such as `../../other-calendar` is a DELETE of that calendar
+/// (`/calendars/other-calendar`) rather than an event on `primary`. `?` also
+/// appends query parameters such as `sendUpdates=all`.
+fn require_google_resource_id(raw: &str, what: &str) -> Result<String, ProviderError> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err(tool_err(format!("{what} is required")));
+    }
+    if id.len() > 1024 {
+        return Err(tool_err(format!("{what} is too long")));
+    }
+    let safe = id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !safe {
+        return Err(tool_err(format!(
+            "{what} must be a single resource id (letters, digits, '_' or '-')"
+        )));
+    }
+    Ok(id.to_string())
+}
+
 /// Returns a valid access token, refreshing when close to expiry.
 async fn access_token(
     http: &reqwest::Client,
@@ -851,6 +877,7 @@ pub async fn gmail_list(
 
     let mut messages = Vec::new();
     for id in ids.iter().take(max as usize) {
+        let id = require_google_resource_id(id, "message id")?;
         let meta = api_get(
             http,
             settings,
@@ -934,6 +961,7 @@ pub async fn gmail_read(
     message_id: &str,
     max_chars: usize,
 ) -> Result<Value, ProviderError> {
+    let message_id = require_google_resource_id(message_id, "message id")?;
     let msg = api_get(
         http,
         settings,
@@ -1061,6 +1089,7 @@ async fn fetch_drive_attachment(
     settings: &SettingsManager,
     file_id: &str,
 ) -> Result<Attachment, ProviderError> {
+    let file_id = require_google_resource_id(file_id, "file id")?;
     let meta = api_get(
         http,
         settings,
@@ -1355,14 +1384,12 @@ pub async fn calendar_delete_event(
     settings: &SettingsManager,
     event_id: &str,
 ) -> Result<Value, ProviderError> {
-    if event_id.trim().is_empty() {
-        return Err(tool_err("`event_id` is required"));
-    }
+    let event_id = require_google_resource_id(event_id, "event id")?;
     api_delete(
         http,
         settings,
         GoogleAccount::User,
-        &format!("{CALENDAR_BASE}/calendars/primary/events/{}", event_id.trim()),
+        &format!("{CALENDAR_BASE}/calendars/primary/events/{event_id}"),
     )
     .await?;
     Ok(json!({ "status": "deleted", "id": event_id.trim() }))
@@ -1544,7 +1571,7 @@ async fn default_task_list_id(
             "No Google Tasks list found. Create a list in Google Tasks, then retry.",
         ));
     }
-    Ok(id.to_string())
+    require_google_resource_id(id, "task list id")
 }
 
 pub async fn tasks_list(
@@ -1638,11 +1665,9 @@ pub async fn tasks_set_completed(
     completed: bool,
     list_id: Option<&str>,
 ) -> Result<Value, ProviderError> {
-    if task_id.trim().is_empty() {
-        return Err(tool_err("`task_id` is required"));
-    }
+    let task_id = require_google_resource_id(task_id, "task id")?;
     let list = match list_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => id.to_string(),
+        Some(id) => require_google_resource_id(id, "task list id")?,
         None => default_task_list_id(http, settings).await?,
     };
     let status = if completed {
@@ -1660,7 +1685,7 @@ pub async fn tasks_set_completed(
         http,
         settings,
         GoogleAccount::User,
-        &format!("{TASKS_BASE}/lists/{list}/tasks/{}", task_id.trim()),
+        &format!("{TASKS_BASE}/lists/{list}/tasks/{task_id}"),
         &body,
     )
     .await?;
@@ -1678,6 +1703,7 @@ pub async fn drive_read_document(
     file_id: &str,
     max_chars: usize,
 ) -> Result<Value, ProviderError> {
+    let file_id = require_google_resource_id(file_id, "file id")?;
     let meta = api_get(
         http,
         settings,
@@ -2359,6 +2385,21 @@ mod tests {
     use super::*;
     use std::io::Write as _;
     use std::net::TcpStream;
+
+    #[test]
+    fn google_resource_id_rejects_path_and_query_injection() {
+        assert!(require_google_resource_id("../../other-calendar", "event id").is_err());
+        assert!(require_google_resource_id(r"..\..\other-calendar", "event id").is_err());
+        assert!(require_google_resource_id("%2e%2e", "event id").is_err());
+        assert!(require_google_resource_id("evt123?sendUpdates=all", "event id").is_err());
+        assert!(require_google_resource_id("..", "event id").is_err());
+        assert!(require_google_resource_id(".", "event id").is_err());
+        assert!(require_google_resource_id("", "event id").is_err());
+        assert_eq!(
+            require_google_resource_id(" 6gqt1k5l_20261211T150000Z ", "event id").unwrap(),
+            "6gqt1k5l_20261211T150000Z"
+        );
+    }
 
     #[test]
     fn oauth_redirect_uri_uses_loopback_with_port() {
